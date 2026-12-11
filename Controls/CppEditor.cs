@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿﻿using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 
 namespace CppLanguageEditor.Controls;
@@ -22,6 +22,7 @@ public sealed class CppEditor : UserControl
     private int _lastSelectionLength;
     private readonly Stack<EditorSnapshot> _undoStack = new();
     private readonly Stack<EditorSnapshot> _redoStack = new();
+    private readonly List<(int Line, int Column, int Length)> _errorHighlights = new();
     private readonly System.Windows.Forms.Timer _highlightTimer;
     private readonly System.Windows.Forms.Timer _undoGroupingTimer;
     private sealed record EditorSnapshot(string Text, int SelectionStart, int SelectionLength);
@@ -29,10 +30,6 @@ public sealed class CppEditor : UserControl
     private const int EM_GETSCROLLPOS = 0x04DD;
     private const int EM_SETSCROLLPOS = 0x04DE;
     private const int WM_SETREDRAW = 0x000B;
-    private const uint RDW_INVALIDATE = 0x0001;
-    private const uint RDW_ERASE = 0x0004;
-    private const uint RDW_UPDATENOW = 0x0100;
-    private const uint RDW_ALLCHILDREN = 0x0080;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint { public int X; public int Y; }
@@ -44,11 +41,6 @@ public sealed class CppEditor : UserControl
     [DllImport("user32.dll", EntryPoint = "SendMessage", CharSet = CharSet.Auto)]
     private static extern IntPtr SendMessageNative(
         IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool RedrawWindow(
-        IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
     private static readonly Regex TokenRegex = new(
         @"(?<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|" +
@@ -97,8 +89,6 @@ public sealed class CppEditor : UserControl
                 _lastSelectionLength = _textBox.SelectionLength;
             }
         };
-        _textBox.VScroll += (_, _) => ScheduleHighlight();
-        _textBox.HScroll += (_, _) => ScheduleHighlight();
         _textBox.KeyDown += HandleEditorKeyDown;
 
         _highlightTimer = new System.Windows.Forms.Timer { Interval = 200 };
@@ -251,17 +241,55 @@ public sealed class CppEditor : UserControl
 
     public void HighlightError(int line, int column, int length = 1)
     {
+        if (line < 1 || column < 1) return;
+        _errorHighlights.Add((line, column, Math.Max(1, length)));
+        ApplyOneErrorHighlight(line, column, length);
+    }
+
+    public void HighlightErrorLine(int line)
+    {
+        if (line < 1 || line > _textBox.Lines.Length) return;
+        int start = _textBox.GetFirstCharIndexFromLine(line - 1);
+        if (start < 0) return;
+        string text = _textBox.Lines[line - 1];
+        int length = Math.Max(1, text.Length);
+        _errorHighlights.Add((line, 1, length));
+        ApplyOneErrorHighlight(line, 1, length);
+    }
+
+    private void ApplyOneErrorHighlight(int line, int column, int length)
+    {
         int start = GetIndex(line, column);
         if (start < 0 || start >= _textBox.TextLength) return;
-        int count = Math.Clamp(length, 1, _textBox.TextLength - start);
-        _textBox.Select(start, count);
-        _textBox.SelectionBackColor = Color.MistyRose;
-        _textBox.SelectionColor = Color.DarkRed;
-        _textBox.Select(start, 0);
+
+        int savedSelectionStart = _textBox.SelectionStart;
+        int savedSelectionLength = _textBox.SelectionLength;
+        NativePoint savedScrollPosition = new();
+        IntPtr hWnd = _textBox.Handle;
+        SendMessage(hWnd, EM_GETSCROLLPOS, IntPtr.Zero, ref savedScrollPosition);
+
+        bool wasHighlighting = _highlighting;
+        _highlighting = true;
+        try
+        {
+            int count = Math.Clamp(length, 1, _textBox.TextLength - start);
+            _textBox.Select(start, count);
+            _textBox.SelectionBackColor = Color.MistyRose;
+            _textBox.SelectionColor = Color.DarkRed;
+        }
+        finally
+        {
+            int safeStart = Math.Clamp(savedSelectionStart, 0, _textBox.TextLength);
+            int safeLength = Math.Clamp(savedSelectionLength, 0, _textBox.TextLength - safeStart);
+            _textBox.Select(safeStart, safeLength);
+            SendMessage(hWnd, EM_SETSCROLLPOS, IntPtr.Zero, ref savedScrollPosition);
+            _highlighting = wasHighlighting;
+        }
     }
 
     public void ClearErrorHighlights()
     {
+        _errorHighlights.Clear();
         _highlightDirty = true;
         _lastVisibleStartChar = -1;
         _lastVisibleEndChar = -1;
@@ -365,6 +393,20 @@ public sealed class CppEditor : UserControl
                 _textBox.SelectionColor = color.Value;
             }
 
+
+            foreach (var error in _errorHighlights)
+            {
+                int start = GetIndex(error.Line, error.Column);
+                if (start < 0 || start >= textLength) continue;
+                int end = Math.Min(start + error.Length, textLength);
+                if (end <= regionStart || start >= regionEnd) continue;
+                int highlightStart = Math.Max(start, regionStart);
+                int highlightEnd = Math.Min(end, regionEnd);
+                _textBox.Select(highlightStart, highlightEnd - highlightStart);
+                _textBox.SelectionBackColor = Color.MistyRose;
+                _textBox.SelectionColor = Color.DarkRed;
+            }
+
             int safeStart = Math.Min(selectionStart, textLength);
             int safeLength = Math.Min(selectionLength, Math.Max(0, textLength - safeStart));
             _textBox.Select(safeStart, safeLength);
@@ -374,9 +416,8 @@ public sealed class CppEditor : UserControl
         {
             _textBox.ResumeLayout();
             SendMessageNative(hWnd, WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
-            RedrawWindow(hWnd, IntPtr.Zero, IntPtr.Zero,
-                RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
             _highlighting = false;
+            _textBox.Invalidate();
         }
     }
 

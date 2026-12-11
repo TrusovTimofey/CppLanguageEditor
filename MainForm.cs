@@ -1,11 +1,14 @@
-using CppLanguageEditor.Controls;
+﻿using CppLanguageEditor.Controls;
 using CppLanguageEditor.Models;
+using CppLanguageEditor.Parsing;
+using System.Diagnostics;
 
 namespace CppLanguageEditor;
 
 public sealed class MainForm : Form
 {
     private readonly CppEditor _editor = new();
+    private readonly FloatConstantParser _parser = new();
     private readonly DataGridView _errorsGrid = new();
     private readonly ToolStripStatusLabel _status = new("Готово");
     private readonly ToolStripStatusLabel _cursorStatus = new("Строка: 1, столбец: 1");
@@ -18,6 +21,9 @@ public sealed class MainForm : Form
     private string? _currentFile;
     private bool _isDirty;
     private bool _loading;
+    private bool _isRunningAnalyzer;
+    private string _lastObservedText = string.Empty;
+    private readonly System.Windows.Forms.Timer _analysisTimer = new() { Interval = 400 };
 
     public MainForm()
     {
@@ -36,15 +42,31 @@ public sealed class MainForm : Form
         statusStrip.Items.Add(_cursorStatus);
 
         BuildToolbar();
+        _analysisTimer.Tick += (_, _) =>
+        {
+            _analysisTimer.Stop();
+            RunAnalyzer();
+        };
         Controls.Add(split);
         Controls.Add(_toolStrip);
         Controls.Add(menu);
         Controls.Add(statusStrip);
         MainMenuStrip = menu;
 
+        _lastObservedText = _editor.EditorText;
         _editor.TextChanged += (_, _) =>
         {
-            if (!_loading) _isDirty = true;
+
+            string currentText = _editor.EditorText;
+            bool contentChanged = !string.Equals(currentText, _lastObservedText, StringComparison.Ordinal);
+            if (!_loading && contentChanged)
+            {
+                _lastObservedText = currentText;
+                _isDirty = true;
+                ClearErrors();
+                _analysisTimer.Stop();
+                _analysisTimer.Start();
+            }
             UpdateTitle();
             UpdateCursorStatus();
         };
@@ -52,6 +74,7 @@ public sealed class MainForm : Form
         _editor.MouseUp += (_, _) => UpdateCursorStatus();
         _errorsGrid.CellDoubleClick += (_, e) => NavigateToError(e.RowIndex);
         FormClosing += OnFormClosing;
+        FormClosed += (_, _) => _analysisTimer.Dispose();
         DragEnter += (_, e) => e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true
             ? DragDropEffects.Copy : DragDropEffects.None;
         DragDrop += (_, e) =>
@@ -90,7 +113,7 @@ public sealed class MainForm : Form
 
         var run = new ToolStripMenuItem("Пуск");
         run.ShortcutKeys = Keys.F5;
-        run.Click += (_, _) => RunAnalyzerPlaceholder();
+        run.Click += (_, _) => RunAnalyzer();
 
         var help = new ToolStripMenuItem("Справка");
         help.DropDownItems.Add(Item("Вызов справки", ShowHelp, Keys.F1));
@@ -123,7 +146,7 @@ public sealed class MainForm : Form
         _toolStrip.Items.Add(ToolButton("Вырезать", "Вырезать", () => _editor.Cut()));
         _toolStrip.Items.Add(ToolButton("Вставить", "Вставить", () => _editor.Paste()));
         _toolStrip.Items.Add(new ToolStripSeparator());
-        _toolStrip.Items.Add(ToolButton("Пуск", "Запустить анализатор (пока не реализован)", RunAnalyzerPlaceholder));
+        _toolStrip.Items.Add(ToolButton("Пуск", "Проверить объявления вещественных констант", RunAnalyzer));
         _toolStrip.Items.Add(ToolButton("Справка", "Справка", ShowHelp));
         _toolStrip.Items.Add(ToolButton("О программе", "О программе", ShowAbout));
     }
@@ -171,8 +194,10 @@ public sealed class MainForm : Form
             ForeColor = Color.FromArgb(65, 72, 85)
         };
         ConfigureErrorGrid();
+ 
         resultPanel.Controls.Add(_errorsGrid);
         resultPanel.Controls.Add(resultHeader);
+        resultHeader.BringToFront();
         split.Panel2.Controls.Add(resultPanel);
         return split;
     }
@@ -187,6 +212,9 @@ public sealed class MainForm : Form
         _errorsGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
         _errorsGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         _errorsGrid.RowHeadersVisible = false;
+        _errorsGrid.Visible = true;
+        _errorsGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
+        _errorsGrid.RowTemplate.Height = 25;
         _errorsGrid.BackgroundColor = Color.White;
         _errorsGrid.Columns.Add("Severity", "Тип");
         _errorsGrid.Columns.Add("Line", "Строка");
@@ -202,6 +230,7 @@ public sealed class MainForm : Form
     {
         int row = _errorsGrid.Rows.Add(error.Severity, error.Line, error.Column, error.Message);
         _errorsGrid.Rows[row].Tag = error;
+        _errorsGrid.Rows[row].Visible = true;
     }
 
     public void ClearErrors()
@@ -218,16 +247,36 @@ public sealed class MainForm : Form
         if (rowIndex < 0 || rowIndex >= _errorsGrid.Rows.Count) return;
         if (_errorsGrid.Rows[rowIndex].Tag is not EditorError error) return;
         _editor.GoToPosition(error.Line, error.Column, error.Length);
-        _editor.HighlightError(error.Line, error.Column, error.Length);
+        _editor.HighlightErrorLine(error.Line);
         _status.Text = $"Переход к ошибке: строка {error.Line}, столбец {error.Column}";
     }
 
-    private void RunAnalyzerPlaceholder()
+    private void RunAnalyzer()
     {
-        _status.Text = "Анализатор пока не подключён. Здесь будет вызов будущего парсера.";
-        MessageBox.Show(this,
-            "Место запуска синтаксического анализатора подготовлено.\nПарсер будет подключён позднее.",
-            "Пуск", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        if (_isRunningAnalyzer) return;
+        _isRunningAnalyzer = true;
+        _analysisTimer.Stop();
+        try
+        {
+            string source = _editor.EditorText;
+            _lastObservedText = source;
+            ClearErrors();
+
+            IReadOnlyList<EditorError> errors = _parser.Parse(source);
+            foreach (EditorError error in errors)
+            {
+                AddError(error);
+                _editor.HighlightErrorLine(error.Line);
+            }
+
+            _status.Text = errors.Count == 0
+                ? "Проверка завершена: ошибок в объявлениях вещественных констант не найдено."
+                : $"Проверка завершена: найдено ошибок — {errors.Count}.";
+        }
+        finally
+        {
+            _isRunningAnalyzer = false;
+        }
     }
 
     private void NewFile()
@@ -235,6 +284,7 @@ public sealed class MainForm : Form
         if (!ConfirmDiscardChanges()) return;
         _loading = true;
         _editor.EditorText = string.Empty;
+        _lastObservedText = _editor.EditorText;
         _loading = false;
         _currentFile = null;
         _isDirty = false;
@@ -260,6 +310,7 @@ public sealed class MainForm : Form
         {
             _loading = true;
             _editor.EditorText = File.ReadAllText(path);
+            _lastObservedText = _editor.EditorText;
             _loading = false;
             _currentFile = path;
             _isDirty = false;
@@ -353,15 +404,174 @@ public sealed class MainForm : Form
 
     private void HandleShortcuts(object? sender, KeyEventArgs e)
     {
-        if (e.KeyCode == Keys.F5) { RunAnalyzerPlaceholder(); e.Handled = true; }
+        if (e.KeyCode == Keys.F5) { RunAnalyzer(); e.Handled = true; }
         else if (e.KeyCode == Keys.F1) { ShowHelp(); e.Handled = true; }
     }
 
     private void ShowTopic(string topic)
     {
-        MessageBox.Show(this,
-            $"Раздел «{topic}» будет заполнен на следующем этапе разработки языкового процессора.",
-            topic, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        const string testCode = "// Корректные объявления\n" +
+            "const float pi = 3.14f;\n" +
+            "constexpr double x = -1.2e-5;\n" +
+            "const double fraction = .125;\n" +
+            "const long double limit = 12.0L;\n\n" +
+            "// Ошибочные объявления — парсер должен их обнаружить\n" +
+            "const float missingExponentDigits = 1.2e;\n" +
+            "const double missingFraction = 1..2;\n" +
+            "const double missingValue = ;\n" +
+            "const double integerOnly = 42;\n";
+
+        if (topic == "Тестовый пример")
+        {
+            _loading = true;
+            try
+            {
+                _editor.EditorText = testCode;
+                _lastObservedText = _editor.EditorText;
+                _currentFile = null;
+                _isDirty = true;
+                ClearErrors();
+                _analysisTimer.Stop();
+                _analysisTimer.Start();
+                UpdateTitle();
+                _editor.Focus();
+                _editor.SelectionStart = 0;
+                _editor.SelectionLength = 0;
+            }
+            finally { _loading = false; }
+            return;
+        }
+
+        if (topic == "Исходный код программы")
+        {
+            OpenExternal("https://github.com/TrusovTimofey/CppLanguageEditor");
+            return;
+        }
+
+        if (topic == "Список литературы")
+        {
+            ShowTextWindow(topic,
+                "Список литературы и материалов\r\n\r\n" +
+                "1. Материалы проекта и исходные документы: папка Google Drive:\r\n" + "https://drive.google.com/drive/folders/1MniXSO3hFpuJ7efA96PdaYLkl8PzAvSb"
+                );
+            return;
+        }
+
+        string content = topic switch
+        {
+            "Постановка задачи" =>
+                "Разработать синтаксический анализатор объявлений вещественных констант языка C/C++ " +
+                "на основе заданной контекстно-свободной грамматики. Анализатор должен находить " +
+                "некорректные объявления и передавать сведения об ошибках в графический интерфейс.",
+            "Грамматика" => GrammarText(),
+            "Классификация грамматики" => ClassificationText(),
+            "Метод анализа" =>
+                "Для реализации синтаксического анализатора данной грамматики можно использовать " +
+                "метод рекурсивного спуска. В программе отдельные методы анализатора разбирают " +
+                "соответствующие нетерминалы грамматики: объявление, спецификатор, тип, список " +
+                "констант, идентификатор и вещественный литерал.",
+            _ => "Для этого раздела нет текста в исходном документе."
+        };
+        ShowTextWindow(topic, content);
+    }
+
+    private static string GrammarText() => """
+        Контекстно-свободная грамматика G для синтаксического анализа объявлений вещественных констант языка C++.
+
+        <Program> → <WSOpt> <Declaration> <ProgramTail> <WSOpt>
+        <ProgramTail> → <WSOpt> <Declaration> <ProgramTail> | ε
+        <Declaration> → <Specifier> <WS> <Type> <WS> <ConstList> <WSOpt> ;
+        <Specifier> → const | constexpr
+        <Type> → float | double | long <WS> double
+        <ConstList> → <Const> <ConstListTail>
+        <ConstListTail> → <WSOpt> , <WSOpt> <Const> <ConstListTail> | ε
+        <Const> → <ID> <WSOpt> = <WSOpt> <Value>
+        <Value> → + <FLOAT_LITERAL> | - <FLOAT_LITERAL> | <FLOAT_LITERAL>
+        <FLOAT_LITERAL> → <Digits> . <DigitsOpt> <ExponentOpt> <SuffixOpt>
+                       | . <Digits> <ExponentOpt> <SuffixOpt>
+                       | <Digits> <Exponent> <SuffixOpt>
+        <Exponent> → e <SignOpt> <Digits> | E <SignOpt> <Digits>
+        <SignOpt> → ε | + | -
+        <SuffixOpt> → ε | f | F | l | L
+        <Digits> → <Digit> <DigitsTail>
+        <Digit> → 0 | 1 | … | 9
+        <ID> → <IDStart> <IDTail>
+        <IDStart> → <Letter> | _
+        <IDChar> → <Letter> | <Digit> | _
+        <Letter> → a…z | A…Z
+        <WS> → один или более пробельных символов
+        <WSOpt> → ε | <WS>
+
+        Терминальный алфавит: латинские буквы, цифры, _, ., +, -, =, запятая, точка с запятой,
+        пробел, табуляция, перевод строки и возврат каретки.
+
+        FLOAT_LITERAL задаёт десятичный вещественный литерал с точкой и/или экспонентой,
+        с необязательным суффиксом f/F или l/L. Шестнадцатеричные литералы и разделители цифр
+        грамматикой не предусмотрены.
+        """;
+
+    private static string ClassificationText() => """
+        Грамматика G = (Vₙ, Vₜ, P, Z).
+
+        Vₙ — множество нетерминальных символов грамматики, включающее Program, Declaration,
+        Specifier, Type, ConstList, Const, Value, FLOAT_LITERAL и вспомогательные символы.
+
+        Vₜ — множество терминальных символов: a…z, A…Z, 0…9, _, ., +, -, =, запятая,
+        точка с запятой, пробел, табуляция, перевод строки и возврат каретки.
+
+        P — множество продукций, приведённых в разделе «Грамматика».
+        Z — начальный символ грамматики: Program.
+
+        По классификации Хомского грамматика относится к типу 2 (контекстно-свободным),
+        поскольку в левой части каждой продукции находится ровно один нетерминальный символ.
+        В данной записи грамматика не является регулярной (тип 3): в правой части некоторых
+        правил присутствует несколько нетерминалов. Она также не относится к типу 1 в данной
+        записи, поскольку содержит ε-продукции для нетерминалов, отличных от начального символа.
+        """;
+
+    private void ShowTextWindow(string title, string content,
+        (string Text, string Url)[]? links = null)
+    {
+        var window = new Form
+        {
+            Text = title,
+            StartPosition = FormStartPosition.CenterParent,
+            Size = new Size(780, 620),
+            MinimumSize = new Size(560, 400),
+            ShowInTaskbar = false
+        };
+        var textBox = new RichTextBox
+        {
+            Dock = DockStyle.Fill,
+            ReadOnly = true,
+            DetectUrls = true,
+            Font = new Font("Consolas", 10F),
+            Text = content,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        window.Controls.Add(textBox);
+        if (links is { Length: > 0 })
+        {
+            var panel = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, Padding = new Padding(8) };
+            foreach (var link in links)
+            {
+                var label = new LinkLabel { Text = link.Text, AutoSize = true, Margin = new Padding(8) };
+                label.LinkClicked += (_, _) => OpenExternal(link.Url);
+                panel.Controls.Add(label);
+            }
+            window.Controls.Add(panel);
+        }
+        window.ShowDialog(this);
+    }
+
+    private static void OpenExternal(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Не удалось открыть ссылку: {ex.Message}", "Открытие ссылки",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private void ShowHelp()
@@ -383,10 +593,13 @@ public sealed class MainForm : Form
         • Выделить все (Ctrl+A).
 
         Текст:
-        Пункты открывают информационные окна-заготовки.
+        • Постановка задачи, грамматика, классификация и метод анализа — справочные материалы.
+        • Тестовый пример — загружает демонстрационный код и запускает автоматическую проверку.
+        • Список литературы — содержит ссылки на материалы проекта и репозиторий.
+        • Исходный код программы — открывает репозиторий GitHub.
 
         Пуск (F5):
-        Точка подключения будущего синтаксического анализатора.
+        Запускает синтаксический анализ объявлений вещественных констант.
 
         Редактор:
         Подсветка базовых конструкций C++ и нумерация строк.
