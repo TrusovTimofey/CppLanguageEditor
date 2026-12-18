@@ -8,4 +8,16 @@
     <AssemblyName>CppLanguageEditor</AssemblyName>
     <RootNamespace>CppLanguageEditor</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <None Remove="Parsing\FloatConstants.g4" />
+  </ItemGroup>
+  <ItemGroup>
+    <Antlr4 Include="Parsing\FloatConstants.g4">
+	  <Package>CppLanguageEditor.Parsing</Package>
+    </Antlr4>
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Antlr4.Runtime.Standard" Version="4.13.1" />
+    <PackageReference Include="Antlr4BuildTasks" Version="13.0.0" />
+  </ItemGroup>
 </Project>

@@ -1,4 +1,4 @@
-﻿using CppLanguageEditor.Controls;
+using CppLanguageEditor.Controls;
 using CppLanguageEditor.Models;
 using CppLanguageEditor.Parsing;
 using System.Diagnostics;
@@ -9,6 +9,8 @@ public sealed class MainForm : Form
 {
     private readonly CppEditor _editor = new();
     private readonly FloatConstantParser _parser = new();
+    private readonly AntlrFloatConstantParser _antlrParser = new();
+    private readonly ToolStripComboBox _parserMode = new() { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = 190 };
     private readonly DataGridView _errorsGrid = new();
     private readonly ToolStripStatusLabel _status = new("Готово");
     private readonly ToolStripStatusLabel _cursorStatus = new("Строка: 1, столбец: 1");
@@ -146,7 +148,18 @@ public sealed class MainForm : Form
         _toolStrip.Items.Add(ToolButton("Вырезать", "Вырезать", () => _editor.Cut()));
         _toolStrip.Items.Add(ToolButton("Вставить", "Вставить", () => _editor.Paste()));
         _toolStrip.Items.Add(new ToolStripSeparator());
-        _toolStrip.Items.Add(ToolButton("Пуск", "Проверить объявления вещественных констант", RunAnalyzer));
+        _toolStrip.Items.Add(new ToolStripLabel("Режим:"));
+        _parserMode.Items.AddRange(new object[] { "Рекурсивный спуск", "ANTLR" });
+        _parserMode.SelectedIndex = 0;
+        _parserMode.ToolTipText = "Выбор синтаксического анализатора";
+        _parserMode.SelectedIndexChanged += (_, _) =>
+        {
+            _status.Text = $"Выбран режим: {_parserMode.SelectedItem}";
+            _analysisTimer.Stop();
+            _analysisTimer.Start();
+        };
+        _toolStrip.Items.Add(_parserMode);
+        _toolStrip.Items.Add(ToolButton("Пуск", "Проверить объявления вещественных констант выбранным парсером", RunAnalyzer));
         _toolStrip.Items.Add(ToolButton("Справка", "Справка", ShowHelp));
         _toolStrip.Items.Add(ToolButton("О программе", "О программе", ShowAbout));
     }
@@ -262,16 +275,19 @@ public sealed class MainForm : Form
             _lastObservedText = source;
             ClearErrors();
 
-            IReadOnlyList<EditorError> errors = _parser.Parse(source);
+            IReadOnlyList<EditorError> errors = _parserMode.SelectedIndex == 1
+                ? _antlrParser.Parse(source)
+                : _parser.Parse(source);
             foreach (EditorError error in errors)
             {
                 AddError(error);
                 _editor.HighlightErrorLine(error.Line);
             }
 
+            string modeName = _parserMode.SelectedIndex == 1 ? "ANTLR" : "рекурсивный спуск";
             _status.Text = errors.Count == 0
-                ? "Проверка завершена: ошибок в объявлениях вещественных констант не найдено."
-                : $"Проверка завершена: найдено ошибок — {errors.Count}.";
+                ? $"Проверка ({modeName}) завершена: ошибок не найдено."
+                : $"Проверка ({modeName}) завершена: найдено ошибок — {errors.Count}.";
         }
         finally
         {
@@ -599,7 +615,8 @@ public sealed class MainForm : Form
         • Исходный код программы — открывает репозиторий GitHub.
 
         Пуск (F5):
-        Запускает синтаксический анализ объявлений вещественных констант.
+        Запускает синтаксический анализ объявлений вещественных констант выбранным режимом.
+        В панели инструментов можно выбрать рекурсивный спуск или ANTLR.
 
         Редактор:
         Подсветка базовых конструкций C++ и нумерация строк.
